@@ -2002,6 +2002,10 @@ namespace Frida {
 		}
 
 		private async bool init_async (int io_priority, Cancellable? cancellable) throws Error, IOError {
+			if (on_init == INTERRUPT && query_frozen (pid)) {
+				throw new Error.INVALID_OPERATION ("Unable to attach to process %u because it is suspended by the cgroup freezer (e.g. Android's cached-apps freezer); resume it before attaching (on Android: `am unfreeze %u`), or spawn it instead", pid, pid);
+			}
+
 			PtraceOptions options = PtraceOptions.TRACESYSGOOD | PtraceOptions.TRACEEXEC;
 
 			bool was_stopped = seize_supported && query_process_state (tid) == 'T';
@@ -2083,6 +2087,38 @@ namespace Frida {
 			return '?';
 		}
 
+		// Detect whether a process is suspended by the cgroup v2 freezer, as used
+		// by Android's cached-apps freezer. Such a process cannot be driven through
+		// ptrace: PTRACE_SEIZE and PTRACE_INTERRUPT still land it in a ptrace-stop,
+		// but a subsequent PTRACE_CONT does not actually run it — it goes straight
+		// back to sleep in the freezer — so any injected call never completes and
+		// the target is left with our modified registers. Refuse up front instead.
+		private static bool query_frozen (uint pid) {
+			try {
+				string cgroup;
+				FileUtils.get_contents ("/proc/%u/cgroup".printf (pid), out cgroup);
+
+				string? unified_path = null;
+				foreach (unowned string line in cgroup.split ("\n")) {
+					if (line.has_prefix ("0::")) {
+						unified_path = line.substring (3);
+						break;
+					}
+				}
+				if (unified_path == null)
+					return false;
+
+				string events;
+				FileUtils.get_contents ("/sys/fs/cgroup%s/cgroup.events".printf (unified_path), out events);
+				foreach (unowned string line in events.split ("\n")) {
+					if (line.has_prefix ("frozen "))
+						return line.substring (7).strip () == "1";
+				}
+			} catch (FileError e) {
+			}
+			return false;
+		}
+
 		public void close () throws Error {
 			if (attach_state == ATTACHED) {
 				ptrace (DETACH, tid);
@@ -2120,6 +2156,27 @@ namespace Frida {
 
 		public void resume () throws Error {
 			ptrace (CONT, tid);
+		}
+
+		// Restore the registers saved before a remote call that failed to run to
+		// completion. SETREGS only works while the thread is in a ptrace-stop; if
+		// our PTRACE_CONT never actually executed the call — e.g. the target is
+		// suspended by the cgroup freezer and went straight back to sleep — the
+		// thread is not stopped and the plain restore fails. Re-stop it and try
+		// again, so we never leave it with a half-applied call frame that would
+		// crash it (at our dummy return address) the moment it is resumed.
+		public async void restore_saved_registers () {
+			try {
+				set_regs (saved_regs);
+				return;
+			} catch (Error e) {
+			}
+
+			try {
+				yield suspend (null);
+				set_regs (saved_regs);
+			} catch (GLib.Error e) {
+			}
 		}
 
 		public void step () throws Error {
@@ -2758,22 +2815,19 @@ namespace Frida {
 			int sig = -1;
 			var result_regs = GPRegs ();
 			session.set_regs (regs);
-			bool restored = false;
 			try {
 				session.resume ();
 				sig = yield session.wait_for_signals ({ SEGV, STOP }, cancellable);
 
 				session.get_regs (&result_regs);
 
-				restored = true;
 				session.set_regs (session.saved_registers);
-			} finally {
-				if (!restored) {
-					try {
-						session.set_regs (session.saved_registers);
-					} catch (Error e) {
-					}
-				}
+			} catch (Error e) {
+				yield session.restore_saved_registers ();
+				throw e;
+			} catch (IOError e) {
+				yield session.restore_saved_registers ();
+				throw e;
 			}
 
 			RemoteCallStatus status = (result_regs.program_counter == DUMMY_RETURN_ADDRESS)
